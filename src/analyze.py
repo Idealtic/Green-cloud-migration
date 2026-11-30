@@ -22,6 +22,7 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")  # không cần màn hình, chạy được trong mọi môi trường
+from matplotlib.patches import Patch
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -45,13 +46,17 @@ SCENARIO_LABELS = {
 
 # cột -> (nhãn trục, tên file). Mean/Std được tính cho đúng các cột này.
 METRICS = {
-    "migration_time_s": ("Thời gian di trú (s)", "migration_time"),
-    "throughput_mbps": ("Thông lượng (Mbps)", "throughput"),
-    "rtt_ms": ("RTT (ms)", "rtt"),
-    "packet_loss_rate": ("Tỉ lệ mất gói (%)", "packet_loss"),
-    "green_energy_kw": ("Công suất xanh tại DC đích (kW)", "green_energy"),
-    "ping_pong_count": ("Số lần ping-pong", "ping_pong"),
+    "migration_time_s": ("Tổng thời gian di trú / lần lặp (s)", "migration_time"),
+    "throughput_mbps": ("Thông lượng WAN khi di trú (Mbps)", "throughput"),
+    "rtt_ms": ("RTT WAN khi di trú (ms)", "rtt"),
+    "packet_loss_rate": ("Tỉ lệ mất gói khi di trú (%)", "packet_loss"),
+    "green_energy_kw": ("Công suất xanh trung bình (kW)", "green_energy"),
+    "ping_pong_count": ("Số lần ping-pong / lần lặp", "ping_pong"),
 }
+
+# Các chỉ số mạng WAN chỉ có ý nghĩa khi thực sự truyền workload (decision == "MIGRATE");
+# các dòng STAY chỉ mang giá trị cục bộ giả định (rtt=0, throughput=1000) nên phải loại ra.
+WAN_ONLY_METRICS = ("rtt_ms", "throughput_mbps", "packet_loss_rate")
 
 
 # ------------------------------------------------------------------------------
@@ -94,14 +99,48 @@ def load_data(csv_dir: Path) -> pd.DataFrame:
 # 2. TÍNH MEAN / STD
 # ------------------------------------------------------------------------------
 def summarize(data: pd.DataFrame) -> pd.DataFrame:
-    """Mean, Std (độ lệch chuẩn mẫu, ddof=1) và số lần lặp n theo (scenario, strategy)."""
-    grouped = data.groupby(["scenario", "strategy"])
-    out = grouped.size().rename("n").to_frame()
+    """Tính Mean, Std (ddof=1) theo đúng đơn vị thực nghiệm của đề bài:
+
+    1. Gom theo từng lần lặp độc lập (scenario, strategy, workload_size_mb, iteration):
+       - migration_time_s : TỔNG thời gian di trú trong mỗi lần lặp (STAY cả lượt -> 0 s).
+       - green_energy_kw  : TRUNG BÌNH công suất xanh tại DC giữ workload qua các chu kỳ.
+       - ping_pong_count  : Giá trị tích lũy CUỐI CÙNG của mỗi lần lặp.
+       Sau đó tính Mean / Std qua n lần lặp (KB1/2/3/5: n=5; KB4 3 mức size x 5: n=15).
+    2. Các chỉ số mạng WAN (rtt_ms, throughput_mbps, packet_loss_rate):
+       - CHỈ tính trên các lượt thực sự di trú qua WAN (decision == "MIGRATE") để không
+         trộn giá trị cục bộ giả định (rtt=0 ms, throughput=1000 Mbps) của các bước STAY.
+    """
+    run_keys = ["scenario", "strategy", "workload_size_mb", "iteration"]
+    per_run = (
+        data.groupby(run_keys, sort=False, dropna=False)
+        .agg(
+            migration_time_s=("migration_time_s", lambda s: s.sum(min_count=1)),
+            green_energy_kw=("green_energy_kw", "mean"),
+            ping_pong_count=("ping_pong_count", "last"),
+        )
+        .reset_index()
+    )
+
+    grouped_runs = per_run.groupby(["scenario", "strategy"], sort=False)
+    out = grouped_runs.size().rename("n").to_frame()
+
+    # Tổng số lượt truyền WAN thật và tỉ lệ chu kỳ quyết định MIGRATE
+    all_grouped = data.groupby(["scenario", "strategy"], sort=False)
+    out["n_migrate"] = all_grouped["decision"].apply(lambda s: int((s == "MIGRATE").sum()))
+    out["migrate_rate"] = all_grouped["decision"].apply(lambda s: float((s == "MIGRATE").mean()))
+
+    # Thống kê cho nhóm chỉ số theo lần lặp (n=5) và nhóm chỉ số WAN-only (decision == "MIGRATE")
+    mig_grouped = data[data["decision"] == "MIGRATE"].groupby(["scenario", "strategy"], sort=False)
     for col in METRICS:
-        out[f"{col}_mean"] = grouped[col].mean()
-        out[f"{col}_std"] = grouped[col].std(ddof=1)  # n=1 -> NaN, được xử lý lúc vẽ
-    out["migrate_rate"] = grouped["decision"].apply(lambda s: (s == "MIGRATE").mean())
-    out = out.reset_index()
+        src = mig_grouped[col] if col in WAN_ONLY_METRICS else grouped_runs[col]
+        out[f"{col}_mean"] = src.mean()
+        out[f"{col}_std"] = src.std(ddof=1)  # n<=1 -> NaN, được xử lý lúc vẽ
+
+    # Đưa migrate_rate về cuối bảng cho dễ đọc
+    ordered_cols = ["n", "n_migrate"] + [
+        f"{col}_{stat}" for col in METRICS for stat in ("mean", "std")
+    ] + ["migrate_rate"]
+    out = out[ordered_cols].reset_index()
 
     order_s = {s: i for i, s in enumerate(SCENARIOS)}
     order_t = {s: i for i, s in enumerate(STRATEGIES)}
@@ -115,6 +154,17 @@ def summarize(data: pd.DataFrame) -> pd.DataFrame:
 # ------------------------------------------------------------------------------
 # 3. VẼ BIỂU ĐỒ
 # ------------------------------------------------------------------------------
+def _fmt_bar_value(val: float) -> str:
+    """Định dạng gọn giá trị trên đầu cột để không tràn sang cột bên cạnh."""
+    if abs(val) < 1e-9:
+        return "0"
+    if abs(val) >= 1000:
+        return f"{val:.0f}"
+    if abs(val) >= 10:
+        return f"{val:.1f}"
+    return f"{val:.2f}"
+
+
 def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) -> None:
     """Cột nhóm: trục x = kịch bản, mỗi nhóm 3 cột = 3 chiến lược, thanh sai số = Std."""
     scenarios = [s for s in SCENARIOS if s in set(summary["scenario"])]
@@ -122,31 +172,124 @@ def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) ->
     width = 0.8 / max(len(strategies), 1)
     x = np.arange(len(scenarios))
 
-    fig, ax = plt.subplots(figsize=(9, 4.8))
+    # Kiểm tra dải giá trị dương để bật thang log cho throughput khi chênh lệch > 50 lần
+    # (ví dụ KB1 mạng Docker không giới hạn ~13 Gbps so với KB2 bottleneck ~10 Mbps).
+    all_means = summary[f"{col}_mean"].dropna().to_numpy(dtype=float)
+    pos_means = all_means[all_means > 0]
+    use_log = (
+        col == "throughput_mbps"
+        and len(pos_means) >= 2
+        and (pos_means.max() / pos_means.min() > 50.0)
+    )
+
+    fig, ax = plt.subplots(figsize=(9.2, 5.0))
+    finite_tops = []
+    no_mig_positions = []
+    bar_labels = []
+
     for i, st in enumerate(strategies):
         sub = summary[summary["strategy"] == st].set_index("scenario")
-        means = [sub[f"{col}_mean"].get(sc, np.nan) for sc in scenarios]
-        stds = [sub[f"{col}_std"].get(sc, np.nan) for sc in scenarios]
-        ax.bar(
-            x + (i - (len(strategies) - 1) / 2) * width,
-            means,
-            width,
-            yerr=np.nan_to_num(stds),
-            capsize=3,
-            label=st,
-            color=STRATEGY_COLORS[st],
-            edgecolor="white",
-            linewidth=0.6,
+        offsets = x + (i - (len(strategies) - 1) / 2) * width
+        means = np.array([sub[f"{col}_mean"].get(sc, np.nan) for sc in scenarios], dtype=float)
+        stds = np.array([sub[f"{col}_std"].get(sc, np.nan) for sc in scenarios], dtype=float)
+        stds_clean = np.nan_to_num(stds, nan=0.0)
+        valid = ~np.isnan(means)
+
+        if valid.any():
+            finite_tops.extend((means[valid] + stds_clean[valid]).tolist())
+
+        if col in WAN_ONLY_METRICS:
+            for pos, is_valid in zip(offsets, valid):
+                if not is_valid:
+                    no_mig_positions.append((pos, STRATEGY_COLORS[st]))
+
+        if use_log:
+            # Trên trục log chỉ vẽ các cột có giá trị > 0; kẹp nhánh dưới của thanh sai số > 0
+            draw = valid & (means > 0)
+            if draw.any():
+                yerr_low = np.minimum(stds_clean[draw], means[draw] * 0.9)
+                yerr_high = stds_clean[draw]
+                ax.bar(
+                    offsets[draw],
+                    means[draw],
+                    width,
+                    yerr=[yerr_low, yerr_high],
+                    capsize=3,
+                    color=STRATEGY_COLORS[st],
+                    edgecolor="white",
+                    linewidth=0.6,
+                )
+        else:
+            if valid.any():
+                ax.bar(
+                    offsets[valid],
+                    means[valid],
+                    width,
+                    yerr=stds_clean[valid],
+                    capsize=3,
+                    color=STRATEGY_COLORS[st],
+                    edgecolor="white",
+                    linewidth=0.6,
+                )
+
+        for pos, m, s_val, is_valid in zip(offsets, means, stds_clean, valid):
+            if is_valid:
+                bar_labels.append((pos, m, m + s_val))
+
+    if use_log:
+        ax.set_yscale("log")
+        ymin = max(0.5, float(pos_means.min()) * 0.25)
+        ymax = max(finite_tops) * 3.0 if finite_tops else 100.0
+        ax.set_ylim(ymin, ymax)
+        stay_y = ymin * 1.15
+        ylabel_display = f"{ylabel} [thang log]"
+    else:
+        ymax = max(finite_tops) if finite_tops else 1.0
+        if ymax <= 0:
+            ymax = 1.0
+        ax.set_ylim(0, ymax * 1.18)
+        stay_y = ymax * 0.02
+        ylabel_display = ylabel
+
+    for pos, m, top in bar_labels:
+        y_text = top * 1.08 if use_log else top + ymax * 0.015
+        ax.text(
+            pos,
+            y_text,
+            _fmt_bar_value(m),
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            color="#222222",
         )
 
+    for pos, color in no_mig_positions:
+        ax.text(
+            pos,
+            stay_y,
+            "STAY",
+            ha="center",
+            va="bottom",
+            fontsize=7,
+            fontweight="bold",
+            color=color,
+            rotation=90,
+            alpha=0.85,
+        )
+
+    ax.set_xlim(-0.55, len(scenarios) - 0.45)
     ax.set_xticks(x)
     ax.set_xticklabels([SCENARIO_LABELS[s] for s in scenarios])
-    ax.set_ylabel(ylabel)
+    ax.set_ylabel(ylabel_display)
     ax.set_title(f"{ylabel}: so sánh 3 chiến lược (Mean ± Std)")
-    ax.grid(axis="y", alpha=0.3)
+    ax.grid(axis="y", alpha=0.3, which="major")
     ax.set_axisbelow(True)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(title="Chiến lược", frameon=False)
+    legend_handles = [
+        Patch(facecolor=STRATEGY_COLORS[st], edgecolor="white", label=st)
+        for st in strategies
+    ]
+    ax.legend(handles=legend_handles, title="Chiến lược", frameon=False)
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -156,36 +299,46 @@ def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) ->
 # 4. DỮ LIỆU GIẢ ĐỂ THỬ CODE (--demo)
 # ------------------------------------------------------------------------------
 def make_demo_csvs(csv_dir: Path, seed: int = 0) -> None:
-    """Sinh kb1..kb5.csv giả đúng CSV_HEADER. CHỈ để thử code, không phải số liệu thật."""
+    """Sinh kb1..kb5.csv giả đúng cấu trúc 5 lần lặp x 4 chu kỳ. CHỈ để thử code."""
     rng = np.random.default_rng(seed)
-    # (rtt, throughput) cơ sở theo kịch bản, chỉ để biểu đồ có hình dạng
     base = {"KB1": (2, 900), "KB2": (20, 40), "KB3": (120, 300), "KB4": (15, 200), "KB5": (30, 120)}
-    mig_prob = {"Proposed": 0.4, "Baseline_A": 0.85, "Baseline_B": 0.15}
-    pingpong = {"Proposed": 0.3, "Baseline_A": 2.5, "Baseline_B": 1.5}
+    mig_prob = {"Proposed": 0.35, "Baseline_A": 0.65, "Baseline_B": 0.0}
     for sc, (rtt0, thr0) in base.items():
+        sizes = [100.0, 500.0, 1000.0] if sc == "KB4" else [100.0]
         rows = []
-        for st in STRATEGIES:
+        for size in sizes:
             for it in range(1, 6):
-                size = float(rng.choice([200, 500, 1000]))
-                thr = max(5.0, rng.normal(thr0, thr0 * 0.08))
-                rows.append(
-                    {
-                        "timestamp": f"2026-11-20T10:{it:02d}:00",
-                        "iteration": it,
-                        "scenario": sc,
-                        "strategy": st,
-                        "current_dc": "dc1",
-                        "decision": "MIGRATE" if rng.random() < mig_prob[st] else "STAY",
-                        "target_dc": "dc2",
-                        "workload_size_mb": size,
-                        "rtt_ms": max(0.1, rng.normal(rtt0, rtt0 * 0.1)),
-                        "throughput_mbps": thr,
-                        "migration_time_s": size * 8 / thr * (1.2 if st == "Baseline_A" else 1.0),
-                        "packet_loss_rate": abs(rng.normal(0.5, 0.3)),
-                        "green_energy_kw": rng.normal(85 if st != "Baseline_B" else 40, 5),
-                        "ping_pong_count": int(rng.poisson(pingpong[st])),
-                    }
-                )
+                for snap in range(1, 5):
+                    for st in STRATEGIES:
+                        do_mig = rng.random() < mig_prob[st]
+                        if do_mig:
+                            rtt = max(0.1, rng.normal(rtt0, rtt0 * 0.1))
+                            thr = max(5.0, rng.normal(thr0, thr0 * 0.08))
+                            mig_t = size * 8 / thr * (1.2 if st == "Baseline_A" else 1.0)
+                            loss = abs(rng.normal(0.5, 0.3))
+                            cur_dc, tgt_dc = "dc1", "dc2"
+                        else:
+                            rtt, thr, mig_t, loss = 0.0, 1000.0, 0.0, 0.0
+                            cur_dc, tgt_dc = "dc1", "dc1"
+                        pp = int(rng.poisson(1.2)) if (st == "Baseline_A" and snap == 4) else 0
+                        rows.append(
+                            {
+                                "timestamp": f"2026-11-20T10:{snap:02d}:00",
+                                "iteration": it,
+                                "scenario": sc,
+                                "strategy": st,
+                                "current_dc": cur_dc,
+                                "decision": "MIGRATE" if do_mig else "STAY",
+                                "target_dc": tgt_dc,
+                                "workload_size_mb": size,
+                                "rtt_ms": rtt,
+                                "throughput_mbps": thr,
+                                "migration_time_s": mig_t,
+                                "packet_loss_rate": loss,
+                                "green_energy_kw": rng.normal(85 if st != "Baseline_B" else 40, 5),
+                                "ping_pong_count": pp,
+                            }
+                        )
         pd.DataFrame(rows, columns=CSV_HEADER).to_csv(csv_dir / f"{sc.lower()}.csv", index=False)
 
 
@@ -210,7 +363,7 @@ def main() -> None:
     else:
         csv_dir = args.csv_dir
         out_dir = args.out_dir or REPO_ROOT / "results" / "figures"
-        summary_path = REPO_ROOT / "results" / "summary_stats.csv"
+        summary_path = (args.out_dir / "summary_stats.csv") if args.out_dir else (REPO_ROOT / "results" / "summary_stats.csv")
 
     data = load_data(csv_dir)
     summary = summarize(data)
