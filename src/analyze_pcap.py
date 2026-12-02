@@ -4,11 +4,13 @@ src/analyze_pcap.py
 Công cụ tự động trích xuất và phân tích gói tin TCP/UDP từ tệp .pcap (hoặc tệp TSV
 đã xuất bởi tshark) cho Kịch bản 5 (KB5 — Lưu lượng nền iperf3).
 
-Các chỉ số trích xuất:
-- Tổng số gói TCP của luồng workload (mặc định tcp.port == 5001), tổng bytes, thời lượng,
-  thông lượng hữu ích (goodput Mbps) và số gói lưu lượng nền (udp.port == 5202).
-- CWND ước lượng qua tcp.analysis.bytes_in_flight (KB) và tcp.window_size (KB):
-  min / mean / median (p50) / p95 / max.
+Các chỉ số trích xuất (mặc định lọc riêng tcp.stream có tổng byte lớn nhất để tách
+phiên truyền payload 100 MB khỏi phiên RTT_PROBE 16 bytes trước đó trên cổng 5001):
+- Tổng số gói TCP của luồng được chọn, tổng bytes tầng liên kết, thời lượng (s),
+  thông lượng tầng liên kết (wire_throughput_mbps tính từ sum(frame.len) hai chiều)
+  và số gói lưu lượng nền (udp.port == 5202).
+- CWND ước lượng qua tcp.analysis.bytes_in_flight (KB) và cửa sổ nhận quảng bá
+  rwnd qua tcp.window_size (KB): min / mean / median (p50) / p95 / max.
 - Độ tin cậy: số gói tcp.analysis.retransmission, tcp.analysis.fast_retransmission,
   tcp.analysis.duplicate_ack và tỷ lệ truyền lại (%).
 - Độ trễ: tcp.analysis.ack_rtt (ms), queue_delay_est_ms = max(0, ack_rtt_ms - base_rtt_ms),
@@ -26,10 +28,12 @@ import math
 import statistics
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 TSHARK_FIELDS: List[str] = [
+    "tcp.stream",
     "frame.time_epoch",
     "frame.time_delta_displayed",
     "frame.len",
@@ -146,12 +150,63 @@ def parse_tsv_lines(lines: Sequence[str]) -> List[Dict[str, str]]:
     return [dict(row) for row in reader]
 
 
+def select_stream_rows(
+    rows: Sequence[Dict[str, str]],
+    stream_mode: str = "largest",
+) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
+    """
+    Lọc luồng TCP cần phân tích:
+    - 'largest': chọn tcp.stream có tổng frame.len lớn nhất (tách riêng phiên payload 100 MB
+      khỏi phiên RTT_PROBE trước đó trên cổng 5001).
+    - 'all': giữ toàn bộ các gói TCP khớp filter.
+    """
+    if not rows:
+        return [], {
+            "stream_mode": stream_mode,
+            "selected_tcp_stream": None,
+            "total_tcp_streams_seen": 0,
+            "tcp_packets_all_streams": 0,
+        }
+
+    grouped: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    byte_totals: Dict[str, int] = defaultdict(int)
+    for row in rows:
+        sid = (row.get("tcp.stream") or "0").strip() or "0"
+        grouped[sid].append(row)
+        flen = _to_float(row.get("frame.len", ""))
+        if flen is not None and flen > 0:
+            byte_totals[sid] += int(flen)
+
+    if stream_mode == "all":
+        selected_rows = list(rows)
+        selected_stream: Optional[str] = "all"
+    elif stream_mode == "largest":
+        selected_stream = max(
+            grouped.keys(),
+            key=lambda sid: (byte_totals[sid], len(grouped[sid])),
+        )
+        selected_rows = grouped[selected_stream]
+    else:
+        raise ValueError(f"stream_mode không hợp lệ: {stream_mode}")
+
+    meta = {
+        "stream_mode": stream_mode,
+        "selected_tcp_stream": selected_stream,
+        "total_tcp_streams_seen": len(grouped),
+        "tcp_packets_all_streams": len(rows),
+    }
+    return selected_rows, meta
+
+
 def analyze_rows(
     rows: Sequence[Dict[str, str]],
     base_rtt_ms: float = 20.0,
     bg_packet_count: Optional[int] = None,
+    stream_mode: str = "largest",
 ) -> Dict[str, Any]:
     """Tính toán toàn bộ chỉ số TCP/Queue Delay từ các bản ghi gói tin."""
+    selected_rows, stream_meta = select_stream_rows(rows, stream_mode=stream_mode)
+
     epochs: List[float] = []
     deltas_ms: List[float] = []
     frame_lens: List[int] = []
@@ -164,7 +219,7 @@ def analyze_rows(
     fast_retrans_count = 0
     dup_ack_count = 0
 
-    for row in rows:
+    for row in selected_rows:
         ep = _to_float(row.get("frame.time_epoch", ""))
         if ep is not None:
             epochs.append(ep)
@@ -198,18 +253,20 @@ def analyze_rows(
         if _is_truthy(row.get("tcp.analysis.duplicate_ack", "")):
             dup_ack_count += 1
 
-    total_packets = len(rows)
+    total_packets = len(selected_rows)
     total_bytes = sum(frame_lens)
     duration_s = (max(epochs) - min(epochs)) if len(epochs) >= 2 else 0.0
-    goodput_mbps = (total_bytes * 8.0 / (duration_s * 1_000_000.0)) if duration_s > 0 else 0.0
+    # Tổng lưu lượng tầng liên kết (gồm cả khung DATA, ACK, header L2-L4 và gói truyền lại)
+    wire_throughput_mbps = (total_bytes * 8.0 / (duration_s * 1_000_000.0)) if duration_s > 0 else 0.0
     retrans_rate_pct = (retrans_count / total_packets * 100.0) if total_packets > 0 else 0.0
 
     summary: Dict[str, Any] = {
+        **stream_meta,
         "total_tcp_packets": total_packets,
         "total_bytes": total_bytes,
         "total_mb": round(total_bytes / 1_000_000.0, 4),
         "duration_s": round(duration_s, 4),
-        "wire_throughput_mbps": round(goodput_mbps, 4),
+        "wire_throughput_mbps": round(wire_throughput_mbps, 4),
         "base_rtt_ms": base_rtt_ms,
         "retransmissions": retrans_count,
         "fast_retransmissions": fast_retrans_count,
@@ -242,20 +299,20 @@ def format_latex_table(summary: Dict[str, Any]) -> str:
         r"\centering",
         r"\renewcommand{\arraystretch}{1.15}",
         r"\setlength{\tabcolsep}{5pt}",
-        r"\caption{Kết quả trích xuất gói tin \texttt{tshark} của luồng workload KB5 (\texttt{tcp.port == 5001})}",
+        r"\caption{Kết quả trích xuất gói tin \texttt{tshark} của luồng workload KB5 tại \texttt{r4:wan\_14} (\texttt{tcp.port == 5001})}",
         r"\label{tab:kb5-tshark}",
-        r"\begin{tabularx}{\textwidth}{|L{5.6cm}|>{\raggedright\arraybackslash}X|}",
+        r"\begin{tabularx}{\textwidth}{|L{5.8cm}|>{\raggedright\arraybackslash}X|}",
         r"\hline",
         r"\textbf{Chỉ số gói tin (\texttt{tshark})} & \textbf{Giá trị đo từ tệp \texttt{.pcap}} \\",
         r"\hline",
-        f"Tổng gói TCP / Dữ liệu bắt được & ${summary['total_tcp_packets']}$ gói / ${_fmt(summary['total_mb'])}\\text{{ MB}}$ \\\\ \\hline",
+        f"Tổng gói TCP (\\texttt{{tcp.stream={summary['selected_tcp_stream']}}}) / Dữ liệu L2--L4 & ${summary['total_tcp_packets']}$ gói / ${_fmt(summary['total_mb'])}\\text{{ MB}}$ \\\\ \\hline",
         f"Thông lượng tầng liên kết (wire) & ${_fmt(summary['wire_throughput_mbps'])}\\text{{ Mbps}}$ trong ${_fmt(summary['duration_s'])}\\text{{ s}}$ \\\\ \\hline",
-        f"Bytes in Flight (xấp xỉ CWND, KB) & TB ${_fmt(bif['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(bif['p95'])}$ \\,|\\, Max ${_fmt(bif['max'])}$ \\\\ \\hline",
-        f"Cửa sổ nhận TCP Window (KB) & Min ${_fmt(win['min'])}$ \\,|\\, TB ${_fmt(win['mean'])}$ \\,|\\, Max ${_fmt(win['max'])}$ \\\\ \\hline",
+        f"Bytes in Flight (\\texttt{{tcp.analysis.\\-bytes\\_in\\_flight}}, xấp xỉ CWND, KB) & TB ${_fmt(bif['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(bif['p95'])}$ \\,|\\, Max ${_fmt(bif['max'])}$ \\\\ \\hline",
+        f"Cửa sổ nhận quảng bá \\texttt{{rwnd}} (\\texttt{{tcp.window\\_size}}, KB) & Min ${_fmt(win['min'])}$ \\,|\\, TB ${_fmt(win['mean'])}$ \\,|\\, Max ${_fmt(win['max'])}$ \\\\ \\hline",
         f"Truyền lại / Fast Retrans / DupACK & ${summary['retransmissions']}$ (${_fmt(summary['retransmission_rate_pct'])}\\%$) / ${summary['fast_retransmissions']}$ / ${summary['duplicate_acks']}$ \\\\ \\hline",
         f"ACK RTT (ms) & Min ${_fmt(rtt['min'])}$ \\,|\\, TB ${_fmt(rtt['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(rtt['p95'])}$ \\,|\\, Max ${_fmt(rtt['max'])}$ \\\\ \\hline",
         f"Trễ hàng đợi ước lượng ($\\text{{ACK RTT}} - {_fmt(summary['base_rtt_ms'])}\\text{{ ms}}$) & TB ${_fmt(qd['mean'])}\\text{{ ms}}$ \\,|\\, $P_{{95}} = {_fmt(qd['p95'])}\\text{{ ms}}$ \\,|\\, Max ${_fmt(qd['max'])}\\text{{ ms}}$ \\\\ \\hline",
-        f"Giãn cách gói \\texttt{{frame.time\\_delta}} (ms) & TB ${_fmt(dt['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(dt['p95'])}$ \\,|\\, Max ${_fmt(dt['max'])}$ \\\\ \\hline",
+        f"Giãn cách gói (\\texttt{{frame.time\\_\\-delta\\_displayed}}, ms) & TB ${_fmt(dt['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(dt['p95'])}$ \\,|\\, Max ${_fmt(dt['max'])}$ \\\\ \\hline",
         r"\end{tabularx}",
         r"\end{table}",
     ]
@@ -289,6 +346,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Display filter đếm gói lưu lượng nền (mặc định: 'udp.port == 5202')",
     )
     ap.add_argument(
+        "--stream-mode",
+        choices=("largest", "all"),
+        default="largest",
+        help="Chọn riêng luồng TCP lớn nhất ('largest') để loại RTT_PROBE hoặc gộp tất cả ('all')",
+    )
+    ap.add_argument(
         "--base-rtt-ms",
         type=float,
         default=20.0,
@@ -318,10 +381,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         rows = parse_tsv_lines(tsv_path.read_text(encoding="utf-8").splitlines())
 
-    summary = analyze_rows(rows, base_rtt_ms=args.base_rtt_ms, bg_packet_count=bg_count)
+    summary = analyze_rows(
+        rows,
+        base_rtt_ms=args.base_rtt_ms,
+        bg_packet_count=bg_count,
+        stream_mode=args.stream_mode,
+    )
 
     if args.out_csv:
-        write_detail_csv(rows, Path(args.out_csv))
+        selected_rows, _ = select_stream_rows(rows, stream_mode=args.stream_mode)
+        write_detail_csv(selected_rows, Path(args.out_csv))
 
     if args.out_json:
         out_json = Path(args.out_json)
