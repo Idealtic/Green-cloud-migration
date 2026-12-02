@@ -34,7 +34,7 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from math import pi, sin
 from pathlib import Path
@@ -479,6 +479,24 @@ class CsvLog:
         self._fh.close()
 
 
+class RunLog:
+    """Log kiểm thử riêng (JSONL), KHÔNG thay đổi CSV_HEADER của nhóm.
+    Mỗi dòng = 1 (iteration, snapshot, strategy): quyết định ban đầu, kết quả truyền,
+    lỗi (nếu có), số đo mạng tới từng DC đích và dự báo xanh."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = path.open("a", encoding="utf-8")
+        self.path = path
+
+    def write(self, rec: Dict[str, Any]) -> None:
+        self._fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        self._fh.flush()
+
+    def close(self) -> None:
+        self._fh.close()
+
+
 class Pipeline:
     def __init__(self, st: Settings, backend: Any, green: GreenSource, args: argparse.Namespace) -> None:
         self.st, self.backend, self.green, self.args = st, backend, green, args
@@ -517,14 +535,15 @@ class Pipeline:
                     probes[s.current_dc] = self.backend.probe(s.current_dc, ctx)
 
             for s in states.values():
-                self._step(s, scenario, size_mb, it, ctx, green, probes[s.current_dc], log)
+                self._step(s, scenario, size_mb, it, ctx, green, probes[s.current_dc], log, sim_t)
 
             if self.backend.name != "mock" and k < self.snapshots - 1 and not self.args.no_sleep:
                 time.sleep(self.st.interval_s)
         return states
 
     def _step(self, s: StrategyState, scenario: str, size_mb: float, it: int, ctx: ProbeContext,
-              green: GreenForecastDict, probe: Dict[str, NetworkMetrics], log: CsvLog) -> None:
+              green: GreenForecastDict, probe: Dict[str, NetworkMetrics], log: CsvLog,
+              sim_t: Optional[datetime] = None) -> None:
         here = s.current_dc
         local = NetworkMetrics(target_dc=here, rtt_ms=self.local.rtt_ms,
                                throughput_mbps=self.local.throughput_mbps,
@@ -533,14 +552,18 @@ class Pipeline:
         result = s.fn(here, green, metrics, size_mb, s.params)
 
         decision, target = result.action, result.target_dc
+        initial_action, initial_target = decision, target   # quyết định của thuật toán, trước khi truyền
+        transfer_status, error = "none", ""
         if decision == Action.MIGRATE:
             try:
                 out = self.backend.transfer(here, target, size_mb, metrics[target], ctx)
                 s.current_dc = target
                 s.migrations += 1
+                transfer_status = "ok"
             except Exception as exc:  # truyền lỗi: ở lại DC cũ, ghi nhận như STAY
                 logger.error("  [%s] di trú %s->%s THẤT BẠI: %s", s.name, here, target, exc)
                 s.failed += 1
+                transfer_status, error = "failed", repr(exc)
                 decision, target = Action.STAY, here
                 out = TransferOutcome(local.rtt_ms, local.throughput_mbps, 0.0, local.packet_loss_rate)
         else:
@@ -556,6 +579,23 @@ class Pipeline:
             packet_loss_rate=round(out.packet_loss_rate, 4),
             green_energy_kw=round(green[target], 4), ping_pong_count=pingpong,
         ))
+        self.jlog.write({
+            "scenario": scenario, "workload_size_mb": size_mb, "iteration": it,
+            "snapshot": ctx.snapshot + 1, "strategy": s.name,
+            "sim_time": sim_t.isoformat() if sim_t else None,
+            "wall_time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "current_dc": here,
+            "initial_action": initial_action.value, "initial_target": initial_target,
+            "final_action": decision.value, "final_target": target,
+            "transfer_status": transfer_status,      # none | ok | failed
+            "error": error,
+            "probe": {dc: asdict(m) for dc, m in probe.items()},   # RTT, thr, loss, queue tới từng DC đích
+            "green_kw": {d: round(v, 4) for d, v in green.items()},
+            "outcome": {"rtt_ms": out.rtt_ms, "throughput_mbps": out.throughput_mbps,
+                        "migration_time_s": out.migration_time_s},
+            "ping_pong_count": pingpong, "reason": result.reason,
+            "details": result.details,
+        })
         logger.info("  [%-10s] %s: %s -> %s | %s", s.name, decision.value, here, target, result.reason)
 
     # ---------- một kịch bản ----------
@@ -566,6 +606,8 @@ class Pipeline:
         suffix = "_mock" if self.backend.name == "mock" else ""
         out_dir = Path(self.args.out_dir) if self.args.out_dir else REPO_ROOT / self.st.pc["output"]["csv_dir"]
         log = CsvLog(out_dir / f"{scenario.lower()}{suffix}.csv", self.args.append)
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.jlog = RunLog(out_dir.parent / "logs" / f"{scenario.lower()}{suffix}_{run_id}.jsonl")
 
         logger.info("=== %s: %s | sizes=%s MB | %d lần lặp x %d chu kỳ ===",
                     scenario, sc_cfg.get("description", ""), sizes, self.iterations, self.snapshots)
@@ -582,8 +624,10 @@ class Pipeline:
                             t["pingpong"] += s.tracker.ping_pong_count
         finally:
             log.close()
+            self.jlog.close()
 
         print(f"\n{scenario} -> {log.path}")
+        print(f"  log kiểm thử -> {self.jlog.path}")
         print(f"  {'Chiến lược':<12}{'dòng':>6}{'di trú':>8}{'lỗi':>6}{'ping-pong':>11}")
         for name, t in totals.items():
             print(f"  {name:<12}{t['rows']:>6}{t['migrations']:>8}{t['failed']:>6}{t['pingpong']:>11}")
