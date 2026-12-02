@@ -239,7 +239,7 @@ def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) ->
     if use_log:
         ax.set_yscale("log")
         ymin = max(0.5, float(pos_means.min()) * 0.25)
-        ymax = max(finite_tops) * 3.0 if finite_tops else 100.0
+        ymax = max(finite_tops) * 4.5 if finite_tops else 100.0
         ax.set_ylim(ymin, ymax)
         stay_y = ymin * 1.15
         ylabel_display = f"{ylabel} [thang log]"
@@ -247,7 +247,7 @@ def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) ->
         ymax = max(finite_tops) if finite_tops else 1.0
         if ymax <= 0:
             ymax = 1.0
-        ax.set_ylim(0, ymax * 1.18)
+        ax.set_ylim(0, ymax * 1.26)
         stay_y = ymax * 0.02
         ylabel_display = ylabel
 
@@ -289,7 +289,13 @@ def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) ->
         Patch(facecolor=STRATEGY_COLORS[st], edgecolor="white", label=st)
         for st in strategies
     ]
-    ax.legend(handles=legend_handles, title="Chiến lược", frameon=False)
+    ax.legend(
+        handles=legend_handles,
+        loc="upper right",
+        ncol=len(strategies),
+        frameon=False,
+        fontsize=8.5,
+    )
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
