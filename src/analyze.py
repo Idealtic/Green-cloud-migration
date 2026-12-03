@@ -35,12 +35,13 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS = ["KB1", "KB2", "KB3", "KB4", "KB5"]
 STRATEGIES = ["Proposed", "Baseline_A", "Baseline_B"]
+BASE_WORKLOAD_MB = 100.0
 STRATEGY_COLORS = {"Proposed": "#2a7fbf", "Baseline_A": "#3a9d5d", "Baseline_B": "#d9822b"}
 SCENARIO_LABELS = {
     "KB1": "KB1\nMạng lý tưởng",
     "KB2": "KB2\nBăng thông thấp",
     "KB3": "KB3\nRTT cao",
-    "KB4": "KB4\nWorkload đổi",
+    "KB4": "KB4\nWorkload (100 MB)",
     "KB5": "KB5\nNhiễu mạng nền",
 }
 
@@ -101,16 +102,18 @@ def load_data(csv_dir: Path) -> pd.DataFrame:
 def summarize(data: pd.DataFrame) -> pd.DataFrame:
     """Tính Mean, Std (ddof=1) theo đúng đơn vị thực nghiệm của đề bài:
 
-    1. Gom theo từng lần lặp độc lập (scenario, strategy, workload_size_mb, iteration):
+    1. Gom theo từng lần lặp độc lập (scenario, workload_size_mb, strategy, iteration):
        - migration_time_s : TỔNG thời gian di trú trong mỗi lần lặp (STAY cả lượt -> 0 s).
        - green_energy_kw  : TRUNG BÌNH công suất xanh tại DC giữ workload qua các chu kỳ.
        - ping_pong_count  : Giá trị tích lũy CUỐI CÙNG của mỗi lần lặp.
-       Sau đó tính Mean / Std qua n lần lặp (KB1/2/3/5: n=5; KB4 3 mức size x 5: n=15).
+       Sau đó tính Mean / Std theo từng nhóm (scenario, workload_size_mb, strategy) qua n=5
+       lần lặp (riêng KB4 tách riêng 3 mức 100 / 500 / 1000 MB để tránh Std giả).
     2. Các chỉ số mạng WAN (rtt_ms, throughput_mbps, packet_loss_rate):
        - CHỈ tính trên các lượt thực sự di trú qua WAN (decision == "MIGRATE") để không
          trộn giá trị cục bộ giả định (rtt=0 ms, throughput=1000 Mbps) của các bước STAY.
     """
-    run_keys = ["scenario", "strategy", "workload_size_mb", "iteration"]
+    group_keys = ["scenario", "workload_size_mb", "strategy"]
+    run_keys = group_keys + ["iteration"]
     per_run = (
         data.groupby(run_keys, sort=False, dropna=False)
         .agg(
@@ -121,16 +124,16 @@ def summarize(data: pd.DataFrame) -> pd.DataFrame:
         .reset_index()
     )
 
-    grouped_runs = per_run.groupby(["scenario", "strategy"], sort=False)
+    grouped_runs = per_run.groupby(group_keys, sort=False)
     out = grouped_runs.size().rename("n").to_frame()
 
     # Tổng số lượt truyền WAN thật và tỉ lệ chu kỳ quyết định MIGRATE
-    all_grouped = data.groupby(["scenario", "strategy"], sort=False)
+    all_grouped = data.groupby(group_keys, sort=False)
     out["n_migrate"] = all_grouped["decision"].apply(lambda s: int((s == "MIGRATE").sum()))
     out["migrate_rate"] = all_grouped["decision"].apply(lambda s: float((s == "MIGRATE").mean()))
 
     # Thống kê cho nhóm chỉ số theo lần lặp (n=5) và nhóm chỉ số WAN-only (decision == "MIGRATE")
-    mig_grouped = data[data["decision"] == "MIGRATE"].groupby(["scenario", "strategy"], sort=False)
+    mig_grouped = data[data["decision"] == "MIGRATE"].groupby(group_keys, sort=False)
     for col in METRICS:
         src = mig_grouped[col] if col in WAN_ONLY_METRICS else grouped_runs[col]
         out[f"{col}_mean"] = src.mean()
@@ -144,11 +147,33 @@ def summarize(data: pd.DataFrame) -> pd.DataFrame:
 
     order_s = {s: i for i, s in enumerate(SCENARIOS)}
     order_t = {s: i for i, s in enumerate(STRATEGIES)}
-    out = out.sort_values(
-        ["scenario", "strategy"],
-        key=lambda col: col.map(order_s if col.name == "scenario" else order_t).fillna(99),
-    )
+    out["_s_ord"] = out["scenario"].map(order_s).fillna(99)
+    out["_t_ord"] = out["strategy"].map(order_t).fillna(99)
+    out = out.sort_values(["_s_ord", "workload_size_mb", "_t_ord"]).drop(columns=["_s_ord", "_t_ord"])
+
+    # Nếu mọi kích thước workload đều là số nguyên (100, 500, 1000) thì xuất gọn dạng nguyên
+    valid_sizes = out["workload_size_mb"].dropna()
+    if not valid_sizes.empty and (valid_sizes % 1 == 0).all():
+        out["workload_size_mb"] = out["workload_size_mb"].astype("Int64")
+
     return out.reset_index(drop=True)
+
+
+def select_base_workload(summary: pd.DataFrame, base_mb: float = BASE_WORKLOAD_MB) -> pd.DataFrame:
+    """Lấy đúng 1 mức workload chuẩn (mặc định 100 MB) cho mỗi kịch bản để so sánh ngang 5 KB."""
+    if "workload_size_mb" not in summary.columns:
+        return summary
+
+    selected = []
+    for _, grp in summary.groupby("scenario", sort=False):
+        sizes = pd.to_numeric(grp["workload_size_mb"], errors="coerce")
+        base_mask = np.isclose(sizes, base_mb, equal_nan=False)
+        if base_mask.any():
+            selected.append(grp[base_mask])
+        else:
+            min_size = sizes.min()
+            selected.append(grp[np.isclose(sizes, min_size, equal_nan=False)])
+    return pd.concat(selected, ignore_index=True) if selected else summary.iloc[0:0]
 
 
 # ------------------------------------------------------------------------------
@@ -166,7 +191,8 @@ def _fmt_bar_value(val: float) -> str:
 
 
 def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) -> None:
-    """Cột nhóm: trục x = kịch bản, mỗi nhóm 3 cột = 3 chiến lược, thanh sai số = Std."""
+    """Cột nhóm: trục x = kịch bản (mức chuẩn 100 MB), mỗi nhóm 3 cột = 3 chiến lược, thanh sai số = Std."""
+    summary = select_base_workload(summary)
     scenarios = [s for s in SCENARIOS if s in set(summary["scenario"])]
     strategies = [s for s in STRATEGIES if s in set(summary["strategy"])]
     width = 0.8 / max(len(strategies), 1)
@@ -301,6 +327,96 @@ def plot_metric(summary: pd.DataFrame, col: str, ylabel: str, out_path: Path) ->
     plt.close(fig)
 
 
+def plot_kb4_workload(summary: pd.DataFrame, out_path: Path) -> bool:
+    """Biểu đồ riêng cho KB4: so sánh thời gian di trú theo từng mức kích thước workload (100/500/1000 MB)."""
+    if "workload_size_mb" not in summary.columns:
+        return False
+
+    kb4 = summary[summary["scenario"] == "KB4"].copy()
+    if kb4.empty:
+        return False
+
+    kb4["_size_num"] = pd.to_numeric(kb4["workload_size_mb"], errors="coerce")
+    sizes = sorted(kb4["_size_num"].dropna().unique().tolist())
+    if len(sizes) < 2:
+        return False
+
+    strategies = [s for s in STRATEGIES if s in set(kb4["strategy"])]
+    width = 0.8 / max(len(strategies), 1)
+    x = np.arange(len(sizes))
+
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
+    finite_tops = []
+    bar_labels = []
+
+    for i, st in enumerate(strategies):
+        sub = kb4[kb4["strategy"] == st].set_index("_size_num")
+        offsets = x + (i - (len(strategies) - 1) / 2) * width
+        means = np.array([sub["migration_time_s_mean"].get(sz, np.nan) for sz in sizes], dtype=float)
+        stds = np.array([sub["migration_time_s_std"].get(sz, np.nan) for sz in sizes], dtype=float)
+        stds_clean = np.nan_to_num(stds, nan=0.0)
+        valid = ~np.isnan(means)
+
+        if valid.any():
+            finite_tops.extend((means[valid] + stds_clean[valid]).tolist())
+            ax.bar(
+                offsets[valid],
+                means[valid],
+                width,
+                yerr=stds_clean[valid],
+                capsize=3,
+                color=STRATEGY_COLORS[st],
+                edgecolor="white",
+                linewidth=0.6,
+            )
+
+        for pos, m, s_val, is_valid in zip(offsets, means, stds_clean, valid):
+            if is_valid:
+                bar_labels.append((pos, m, m + s_val))
+
+    ymax = max(finite_tops) if finite_tops else 1.0
+    if ymax <= 0:
+        ymax = 1.0
+    ax.set_ylim(0, ymax * 1.24)
+
+    for pos, m, top in bar_labels:
+        ax.text(
+            pos,
+            top + ymax * 0.015,
+            _fmt_bar_value(m),
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            color="#222222",
+        )
+
+    size_labels = [f"{int(sz)} MB" if float(sz).is_integer() else f"{sz:g} MB" for sz in sizes]
+    ax.set_xlim(-0.55, len(sizes) - 0.45)
+    ax.set_xticks(x)
+    ax.set_xticklabels(size_labels)
+    ax.set_xlabel("Kích thước workload")
+    ax.set_ylabel("Tổng thời gian di trú / lần lặp (s)")
+    ax.set_title("KB4 — Thời gian di trú theo kích thước workload (Mean ± Std)")
+    ax.grid(axis="y", alpha=0.3, which="major")
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right"]].set_visible(False)
+    legend_handles = [
+        Patch(facecolor=STRATEGY_COLORS[st], edgecolor="white", label=st)
+        for st in strategies
+    ]
+    ax.legend(
+        handles=legend_handles,
+        loc="upper left",
+        ncol=len(strategies),
+        frameon=False,
+        fontsize=8.5,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+    return True
+
+
 # ------------------------------------------------------------------------------
 # 4. DỮ LIỆU GIẢ ĐỂ THỬ CODE (--demo)
 # ------------------------------------------------------------------------------
@@ -379,9 +495,14 @@ def main() -> None:
     summary.to_csv(summary_path, index=False, float_format="%.4f")
     print(f"Đã ghi bảng tổng hợp: {summary_path}")
 
+    summary_base = select_base_workload(summary)
+    n_plots = 0
     for col, (ylabel, fname) in METRICS.items():
-        plot_metric(summary, col, ylabel, out_dir / f"{fname}.png")
-    print(f"Đã vẽ {len(METRICS)} biểu đồ vào: {out_dir}")
+        plot_metric(summary_base, col, ylabel, out_dir / f"{fname}.png")
+        n_plots += 1
+    if plot_kb4_workload(summary, out_dir / "kb4_workload_scaling.png"):
+        n_plots += 1
+    print(f"Đã vẽ {n_plots} biểu đồ vào: {out_dir}")
 
     if tmp is not None:
         tmp.cleanup()
