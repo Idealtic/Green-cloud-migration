@@ -1,0 +1,62 @@
+{
+  "stream_mode": "largest",
+  "selected_tcp_stream": "1",
+  "total_tcp_streams_seen": 2,
+  "tcp_packets_all_streams": 27871,
+  "total_tcp_packets": 27857,
+  "total_bytes": 101920372,
+  "total_mb": 101.9204,
+  "duration_s": 14.267,
+  "wire_throughput_mbps": 57.1504,
+  "base_rtt_ms": 20.0,
+  "retransmissions": 3,
+  "fast_retransmissions": 0,
+  "duplicate_acks": 200,
+  "retransmission_rate_pct": 0.0108,
+  "bytes_in_flight_kb": {
+    "count": 14343,
+    "min": 0.0312,
+    "mean": 1010.8933,
+    "std": 292.9707,
+    "p50": 1030.8516,
+    "p95": 1597.7492,
+    "max": 2519.75
+  },
+  "tcp_window_size_kb": {
+    "count": 27857,
+    "min": 62.7344,
+    "mean": 2555.563,
+    "std": 2962.6563,
+    "p50": 63.0,
+    "p95": 6594.0,
+    "max": 6594.0
+  },
+  "ack_rtt_ms": {
+    "count": 13172,
+    "min": 0.01,
+    "mean": 142.2481,
+    "std": 36.0261,
+    "p50": 149.5095,
+    "p95": 200.7471,
+    "max": 463.141
+  },
+  "queue_delay_est_ms": {
+    "count": 13172,
+    "min": 0.0,
+    "mean": 122.2541,
+    "std": 36.0038,
+    "p50": 129.5095,
+    "p95": 180.7471,
+    "max": 443.141
+  },
+  "inter_packet_delta_ms": {
+    "count": 27857,
+    "min": 0.0,
+    "mean": 0.5114,
+    "std": 0.6717,
+    "p50": 0.023,
+    "p95": 1.434,
+    "max": 45.252
+  },
+  "background_udp_packets": 58605
+}
