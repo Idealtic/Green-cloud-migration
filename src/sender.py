@@ -403,12 +403,14 @@ def measure_network_metrics(
         measure_rtt_before_send=False,
     )
 
+    # Ước lượng trễ hàng đợi qua phần chênh RTT trung bình so với RTT nhỏ nhất quan sát được
+    queue_delay_est_ms = max(0.0, rtt_stats["avg_rtt_ms"] - rtt_stats["min_rtt_ms"])
     return NetworkMetrics(
         target_dc=target_dc,
         rtt_ms=round(rtt_stats["avg_rtt_ms"], 4),
         throughput_mbps=round(probe_transfer.throughput_mbps, 4),
         packet_loss_rate=round(packet_loss_rate, 4),
-        queue_delay_ms=round(rtt_stats["jitter_ms"], 4),
+        queue_delay_ms=round(queue_delay_est_ms, 4),
     )
 
 

@@ -5,16 +5,16 @@ Công cụ tự động trích xuất và phân tích gói tin TCP/UDP từ tệ
 đã xuất bởi tshark) cho Kịch bản 5 (KB5 — Lưu lượng nền iperf3).
 
 Các chỉ số trích xuất (mặc định lọc riêng tcp.stream có tổng byte lớn nhất để tách
-phiên truyền payload 100 MB khỏi phiên RTT_PROBE 16 bytes trước đó trên cổng 5001):
-- Tổng số gói TCP của luồng được chọn, tổng bytes tầng liên kết, thời lượng (s),
-  thông lượng tầng liên kết (wire_throughput_mbps tính từ sum(frame.len) hai chiều)
+phiên truyền payload 100 MB khỏi phiên RTT_PROBE 16 bytes trước đó trên cổng 5001,
+đồng thời tách rạch ròi 2 chiều gửi DATA và trả ACK):
+- Chiều gửi (sender -> receiver): bytes_in_flight (ước lượng CWND, KB), số gói truyền lại
+  (retransmission, fast_retransmission) và tỷ lệ truyền lại theo tổng gói DATA (%).
+- Chiều nhận (receiver -> sender): cửa sổ nhận quảng bá rwnd (tcp.window_size, KB),
+  tcp.analysis.ack_rtt (ms), queue_delay_est_ms = max(0, ack_rtt_ms - base_rtt_ms)
+  và tcp.analysis.duplicate_ack.
+- Toàn stream: tổng gói TCP (DATA + ACK), tổng bytes L2-L4, thời lượng (s),
+  thông lượng tầng liên kết (wire_throughput_mbps), frame.time_delta_displayed (ms)
   và số gói lưu lượng nền (udp.port == 5202).
-- CWND ước lượng qua tcp.analysis.bytes_in_flight (KB) và cửa sổ nhận quảng bá
-  rwnd qua tcp.window_size (KB): min / mean / median (p50) / p95 / max.
-- Độ tin cậy: số gói tcp.analysis.retransmission, tcp.analysis.fast_retransmission,
-  tcp.analysis.duplicate_ack và tỷ lệ truyền lại (%).
-- Độ trễ: tcp.analysis.ack_rtt (ms), queue_delay_est_ms = max(0, ack_rtt_ms - base_rtt_ms),
-  và frame.time_delta_displayed (ms).
 
 Phụ trách: Cao Văn Phú (feat/socket-engine)
 """
@@ -198,24 +198,58 @@ def select_stream_rows(
     return selected_rows, meta
 
 
+def detect_stream_directions(
+    rows: Sequence[Dict[str, str]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Xác định cặp (sender_ip, receiver_ip) theo cặp (ip.src, ip.dst) có tổng frame.len lớn nhất.
+    Trả về (None, None) nếu dữ liệu thiếu cột ip.src hoặc ip.dst.
+    """
+    pair_bytes: Dict[Tuple[str, str], int] = defaultdict(int)
+    pair_counts: Dict[Tuple[str, str], int] = defaultdict(int)
+    for row in rows:
+        src = (row.get("ip.src") or "").strip()
+        dst = (row.get("ip.dst") or "").strip()
+        if not src or not dst:
+            continue
+        flen = _to_float(row.get("frame.len", ""))
+        pair_bytes[(src, dst)] += int(flen) if (flen is not None and flen > 0) else 0
+        pair_counts[(src, dst)] += 1
+
+    if not pair_bytes:
+        return None, None
+
+    sender_ip, receiver_ip = max(
+        pair_bytes.keys(),
+        key=lambda pair: (pair_bytes[pair], pair_counts[pair]),
+    )
+    return sender_ip, receiver_ip
+
+
 def analyze_rows(
     rows: Sequence[Dict[str, str]],
     base_rtt_ms: float = 20.0,
     bg_packet_count: Optional[int] = None,
     stream_mode: str = "largest",
 ) -> Dict[str, Any]:
-    """Tính toán toàn bộ chỉ số TCP/Queue Delay từ các bản ghi gói tin."""
+    """Tính toán toàn bộ chỉ số TCP/Queue Delay theo từng chiều truyền DATA và ACK."""
     selected_rows, stream_meta = select_stream_rows(rows, stream_mode=stream_mode)
+    sender_ip, receiver_ip = detect_stream_directions(selected_rows)
+    has_directions = sender_ip is not None and receiver_ip is not None
 
     epochs: List[float] = []
     deltas_ms: List[float] = []
     frame_lens: List[int] = []
+    data_lens: List[int] = []
     win_sizes_kb: List[float] = []
     bif_kb: List[float] = []
     ack_rtts_ms: List[float] = []
     queue_delays_ms: List[float] = []
 
-    retrans_count = 0
+    data_packets = 0
+    ack_packets = 0
+    retrans_data_count = 0
+    retrans_all_count = 0
     fast_retrans_count = 0
     dup_ack_count = 0
 
@@ -229,46 +263,73 @@ def analyze_rows(
             deltas_ms.append(dt * 1000.0)
 
         flen = _to_float(row.get("frame.len", ""))
-        if flen is not None and flen >= 0:
-            frame_lens.append(int(flen))
+        flen_int = int(flen) if (flen is not None and flen >= 0) else None
+        if flen_int is not None:
+            frame_lens.append(flen_int)
 
-        ws = _to_float(row.get("tcp.window_size", ""))
-        if ws is not None and ws >= 0:
-            win_sizes_kb.append(ws / 1024.0)
+        src = (row.get("ip.src") or "").strip()
+        dst = (row.get("ip.dst") or "").strip()
+        is_data_dir = (not has_directions) or (src == sender_ip and dst == receiver_ip)
+        is_ack_dir = (not has_directions) or (src == receiver_ip and dst == sender_ip)
 
-        bif = _to_float(row.get("tcp.analysis.bytes_in_flight", ""))
-        if bif is not None and bif >= 0:
-            bif_kb.append(bif / 1024.0)
+        is_retrans = _is_truthy(row.get("tcp.analysis.retransmission", ""))
+        if is_retrans:
+            retrans_all_count += 1
 
-        ack_rtt = _to_float(row.get("tcp.analysis.ack_rtt", ""))
-        if ack_rtt is not None and ack_rtt >= 0:
-            rtt_ms = ack_rtt * 1000.0
-            ack_rtts_ms.append(rtt_ms)
-            queue_delays_ms.append(max(0.0, rtt_ms - base_rtt_ms))
+        if is_data_dir:
+            data_packets += 1
+            if flen_int is not None:
+                data_lens.append(flen_int)
+            bif = _to_float(row.get("tcp.analysis.bytes_in_flight", ""))
+            if bif is not None and bif >= 0:
+                bif_kb.append(bif / 1024.0)
+            if is_retrans:
+                retrans_data_count += 1
+            if _is_truthy(row.get("tcp.analysis.fast_retransmission", "")):
+                fast_retrans_count += 1
 
-        if _is_truthy(row.get("tcp.analysis.retransmission", "")):
-            retrans_count += 1
-        if _is_truthy(row.get("tcp.analysis.fast_retransmission", "")):
-            fast_retrans_count += 1
-        if _is_truthy(row.get("tcp.analysis.duplicate_ack", "")):
-            dup_ack_count += 1
+        if is_ack_dir:
+            ack_packets += 1
+            ws = _to_float(row.get("tcp.window_size", ""))
+            if ws is not None and ws >= 0:
+                win_sizes_kb.append(ws / 1024.0)
+
+            ack_rtt = _to_float(row.get("tcp.analysis.ack_rtt", ""))
+            if ack_rtt is not None and ack_rtt >= 0:
+                rtt_ms = ack_rtt * 1000.0
+                ack_rtts_ms.append(rtt_ms)
+                queue_delays_ms.append(max(0.0, rtt_ms - base_rtt_ms))
+
+            if _is_truthy(row.get("tcp.analysis.duplicate_ack", "")):
+                dup_ack_count += 1
 
     total_packets = len(selected_rows)
     total_bytes = sum(frame_lens)
+    data_bytes = sum(data_lens)
     duration_s = (max(epochs) - min(epochs)) if len(epochs) >= 2 else 0.0
-    # Tổng lưu lượng tầng liên kết (gồm cả khung DATA, ACK, header L2-L4 và gói truyền lại)
+    # Tổng lưu lượng tầng liên kết hai chiều (DATA + ACK) và riêng chiều gửi DATA
     wire_throughput_mbps = (total_bytes * 8.0 / (duration_s * 1_000_000.0)) if duration_s > 0 else 0.0
-    retrans_rate_pct = (retrans_count / total_packets * 100.0) if total_packets > 0 else 0.0
+    data_wire_throughput_mbps = (data_bytes * 8.0 / (duration_s * 1_000_000.0)) if duration_s > 0 else 0.0
+    denom_packets = data_packets if (has_directions and data_packets > 0) else total_packets
+    retrans_rate_pct = (retrans_data_count / denom_packets * 100.0) if denom_packets > 0 else 0.0
 
     summary: Dict[str, Any] = {
         **stream_meta,
+        "sender_ip": sender_ip,
+        "receiver_ip": receiver_ip,
         "total_tcp_packets": total_packets,
+        "data_packets": data_packets,
+        "ack_packets": ack_packets,
         "total_bytes": total_bytes,
         "total_mb": round(total_bytes / 1_000_000.0, 4),
+        "data_bytes": data_bytes,
+        "data_mb": round(data_bytes / 1_000_000.0, 4),
         "duration_s": round(duration_s, 4),
         "wire_throughput_mbps": round(wire_throughput_mbps, 4),
+        "data_wire_throughput_mbps": round(data_wire_throughput_mbps, 4),
         "base_rtt_ms": base_rtt_ms,
-        "retransmissions": retrans_count,
+        "retransmissions": retrans_data_count,
+        "total_retransmissions_all_dirs": retrans_all_count,
         "fast_retransmissions": fast_retrans_count,
         "duplicate_acks": dup_ack_count,
         "retransmission_rate_pct": round(retrans_rate_pct, 4),
@@ -305,12 +366,12 @@ def format_latex_table(summary: Dict[str, Any]) -> str:
         r"\hline",
         r"\textbf{Chỉ số gói tin (\texttt{tshark})} & \textbf{Giá trị đo từ tệp \texttt{.pcap}} \\",
         r"\hline",
-        f"Tổng gói TCP (\\texttt{{tcp.stream={summary['selected_tcp_stream']}}}) / Dữ liệu L2--L4 & ${summary['total_tcp_packets']}$ gói / ${_fmt(summary['total_mb'])}\\text{{ MB}}$ \\\\ \\hline",
-        f"Thông lượng tầng liên kết (wire) & ${_fmt(summary['wire_throughput_mbps'])}\\text{{ Mbps}}$ trong ${_fmt(summary['duration_s'])}\\text{{ s}}$ \\\\ \\hline",
+        f"Gói TCP (\\texttt{{tcp.stream={summary['selected_tcp_stream']}}}) DATA / ACK & ${summary['data_packets']}$ gửi / ${summary['ack_packets']}$ ACK (${_fmt(summary['data_mb'])}\\text{{ MB}}$ chiều gửi) \\\\ \\hline",
+        f"Thông lượng tầng liên kết (chiều DATA) & ${_fmt(summary['data_wire_throughput_mbps'])}\\text{{ Mbps}}$ trong ${_fmt(summary['duration_s'])}\\text{{ s}}$ \\\\ \\hline",
         f"Bytes in Flight (\\texttt{{tcp.analysis.\\-bytes\\_in\\_flight}}, xấp xỉ CWND, KB) & TB ${_fmt(bif['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(bif['p95'])}$ \\,|\\, Max ${_fmt(bif['max'])}$ \\\\ \\hline",
-        f"Cửa sổ nhận quảng bá \\texttt{{rwnd}} (\\texttt{{tcp.window\\_size}}, KB) & Min ${_fmt(win['min'])}$ \\,|\\, TB ${_fmt(win['mean'])}$ \\,|\\, Max ${_fmt(win['max'])}$ \\\\ \\hline",
-        f"Truyền lại / Fast Retrans / DupACK & ${summary['retransmissions']}$ (${_fmt(summary['retransmission_rate_pct'])}\\%$) / ${summary['fast_retransmissions']}$ / ${summary['duplicate_acks']}$ \\\\ \\hline",
-        f"ACK RTT (ms) & Min ${_fmt(rtt['min'])}$ \\,|\\, TB ${_fmt(rtt['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(rtt['p95'])}$ \\,|\\, Max ${_fmt(rtt['max'])}$ \\\\ \\hline",
+        f"Cửa sổ nhận \\texttt{{rwnd}} chiều ACK (\\texttt{{tcp.window\\_size}}, KB) & Min ${_fmt(win['min'])}$ \\,|\\, $P_{{50}} = {_fmt(win['p50'])}$ \\,|\\, TB ${_fmt(win['mean'])}$ \\,|\\, Max ${_fmt(win['max'])}$ \\\\ \\hline",
+        f"Truyền lại chiều DATA / Fast Retrans / DupACK & ${summary['retransmissions']}$ (${_fmt(summary['retransmission_rate_pct'])}\\%$) / ${summary['fast_retransmissions']}$ / ${summary['duplicate_acks']}$ \\\\ \\hline",
+        f"ACK RTT chiều ACK (ms) & Min ${_fmt(rtt['min'])}$ \\,|\\, TB ${_fmt(rtt['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(rtt['p95'])}$ \\,|\\, Max ${_fmt(rtt['max'])}$ \\\\ \\hline",
         f"Trễ hàng đợi ước lượng ($\\text{{ACK RTT}} - {_fmt(summary['base_rtt_ms'])}\\text{{ ms}}$) & TB ${_fmt(qd['mean'])}\\text{{ ms}}$ \\,|\\, $P_{{95}} = {_fmt(qd['p95'])}\\text{{ ms}}$ \\,|\\, Max ${_fmt(qd['max'])}\\text{{ ms}}$ \\\\ \\hline",
         f"Giãn cách gói (\\texttt{{frame.time\\_\\-delta\\_displayed}}, ms) & TB ${_fmt(dt['mean'])}$ \\,|\\, $P_{{95}} = {_fmt(dt['p95'])}$ \\,|\\, Max ${_fmt(dt['max'])}$ \\\\ \\hline",
         r"\end{tabularx}",
