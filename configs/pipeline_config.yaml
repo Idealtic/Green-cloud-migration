@@ -30,8 +30,8 @@ scenarios:
   KB5:
     description: "Lưu lượng nền iperf3"
     netem_cmd: null
-    background_start_cmd: null            # ví dụ: "bash scripts/run_background_traffic.sh start"
-    background_stop_cmd: null             # ví dụ: "bash scripts/run_background_traffic.sh stop"
+    background_start_cmd: "bash scripts/run_background_traffic.sh start"
+    background_stop_cmd: "bash scripts/run_background_traffic.sh stop"
 
 # Tham số override cho decide_proposed (Hoàng). Để trống = dùng
 # DEFAULT_OBJECTIVE_PARAMS trong src/objective.py (tránh lệch mặc định giữa 2 nơi).
