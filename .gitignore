@@ -24,3 +24,7 @@ results/pcap/*.pcap
 
 # Temporary simulation outputs
 *.log
+
+# Log chạy pipeline (sinh lại được)
+results/logs/
+*.jsonl

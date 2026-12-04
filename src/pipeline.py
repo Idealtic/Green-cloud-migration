@@ -437,7 +437,7 @@ class ScenarioEnv:
         if not self.active:
             return
         cmds = []
-        if self._bg_started:
+        if self._bg_started and self.cfg.get("background_stop_cmd"):
             cmds.append(self.cfg["background_stop_cmd"])
         cmds.append(DEFAULT_NETEM_CMD.replace("{scenario}", "clear"))  # gỡ netem, trả mạng sạch
         for cmd in cmds:
@@ -513,6 +513,9 @@ class Pipeline:
         # hysteresis chỉ gắn cho Proposed; Baseline luôn nhận params=None
         self.proposed_params = {**(st.pc.get("decision_params") or {}),
                                 "hysteresis_threshold": st.hysteresis_threshold}
+        # log JSONL chỉ được tạo trong run_scenario(); khởi tạo None để run_iteration()
+        # gọi trực tiếp (unit test) không crash AttributeError.
+        self.jlog: Optional[RunLog] = None
         self.local = NetworkMetrics(target_dc="", **st.pc["probe"]["local"])
 
     # ---------- một lần lặp ----------
@@ -579,23 +582,24 @@ class Pipeline:
             packet_loss_rate=round(out.packet_loss_rate, 4),
             green_energy_kw=round(green[target], 4), ping_pong_count=pingpong,
         ))
-        self.jlog.write({
-            "scenario": scenario, "workload_size_mb": size_mb, "iteration": it,
-            "snapshot": ctx.snapshot + 1, "strategy": s.name,
-            "sim_time": sim_t.isoformat() if sim_t else None,
-            "wall_time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "current_dc": here,
-            "initial_action": initial_action.value, "initial_target": initial_target,
-            "final_action": decision.value, "final_target": target,
-            "transfer_status": transfer_status,      # none | ok | failed
-            "error": error,
-            "probe": {dc: asdict(m) for dc, m in probe.items()},   # RTT, thr, loss, queue tới từng DC đích
-            "green_kw": {d: round(v, 4) for d, v in green.items()},
-            "outcome": {"rtt_ms": out.rtt_ms, "throughput_mbps": out.throughput_mbps,
-                        "migration_time_s": out.migration_time_s},
-            "ping_pong_count": pingpong, "reason": result.reason,
-            "details": result.details,
-        })
+        if self.jlog is not None:
+            self.jlog.write({
+                "scenario": scenario, "workload_size_mb": size_mb, "iteration": it,
+                "snapshot": ctx.snapshot + 1, "strategy": s.name,
+                "sim_time": sim_t.isoformat() if sim_t else None,
+                "wall_time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "current_dc": here,
+                "initial_action": initial_action.value, "initial_target": initial_target,
+                "final_action": decision.value, "final_target": target,
+                "transfer_status": transfer_status,      # none | ok | failed
+                "error": error,
+                "probe": {dc: asdict(m) for dc, m in probe.items()},   # RTT, thr, loss, queue tới từng DC đích
+                "green_kw": {d: round(v, 4) for d, v in green.items()},
+                "outcome": {"rtt_ms": out.rtt_ms, "throughput_mbps": out.throughput_mbps,
+                            "migration_time_s": out.migration_time_s},
+                "ping_pong_count": pingpong, "reason": result.reason,
+                "details": result.details,
+            })
         logger.info("  [%-10s] %s: %s -> %s | %s", s.name, decision.value, here, target, result.reason)
 
     # ---------- một kịch bản ----------

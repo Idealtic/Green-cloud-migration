@@ -1,0 +1,10 @@
+# Thư viện Python bắt buộc (suy ra từ import trong src/*.py)
+pyyaml>=6.0
+numpy>=1.26
+pandas>=2.2
+# model.pkl được pickle bằng scikit-learn 1.5.1. Dockerfile dùng Python 3.14 nên không ghim
+# cứng 1.5.1 (không có wheel cho 3.14). Dự báo lệch tối đa ~0,39 kW giữa 1.5.1 và 1.9.x;
+# nếu cần tái lập tuyệt đối: python3.12 + scikit-learn==1.5.1, hoặc retrain bằng src/train_energy_model.py.
+scikit-learn>=1.5.1,<2
+joblib>=1.3
+matplotlib>=3.8
