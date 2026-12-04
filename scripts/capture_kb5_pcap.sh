@@ -21,6 +21,7 @@
 #   bash scripts/capture_kb5_pcap.sh sample results/pcap/kb5_trace.pcap 2000
 # =====================================================================
 set -euo pipefail
+export MSYS_NO_PATHCONV=1
 
 R4="${R4_CONTAINER:-router-r4-firewall}"
 DC1="${DC1_CONTAINER:-dc1}"
@@ -77,8 +78,8 @@ make_sample() {
   local src_pcap="$1"
   local count="${2:-$SAMPLE_PACKETS}"
   check_container_running "$DC1"
-  echo "==> Đang trích xuất ${count} gói đầu sang ${SAMPLE_PCAP}..."
-  docker exec "$DC1" tcpdump -r "$src_pcap" -c "$count" -w "$SAMPLE_PCAP"
+  echo "==> Đang trích xuất ${count} gói TCP cổng ${WORKLOAD_PORT} đầu tiên sang ${SAMPLE_PCAP}..."
+  docker exec "$DC1" tcpdump -r "$src_pcap" -c "$count" -w "$SAMPLE_PCAP" "tcp port ${WORKLOAD_PORT}"
 }
 
 run_analyze() {

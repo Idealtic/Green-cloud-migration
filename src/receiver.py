@@ -256,7 +256,11 @@ class WorkloadReceiver:
 
     def _handle_workload_transfer(self, conn: socket.socket, addr: Tuple[str, int]) -> None:
         """Nhận luồng chunk workload, xác thực SHA-256 và gửi bản tin WORKLOAD_ACK."""
-        rest = recv_exact(conn, WORKLOAD_REST_STRUCT.size)
+        try:
+            rest = recv_exact(conn, WORKLOAD_REST_STRUCT.size)
+        except (ConnectionError, socket.timeout, OSError) as exc:
+            logger.warning("Lỗi đọc header WORKLOAD_START từ %s: %s", addr, exc)
+            return
         if not rest:
             return
 
@@ -291,6 +295,9 @@ class WorkloadReceiver:
                     hasher.update(chunk)
                 if out_file is not None:
                     out_file.write(chunk)
+        except (ConnectionError, socket.timeout, OSError) as exc:
+            logger.warning("Kết nối từ %s bị gián đoạn khi nhận [%s]: %s", addr, transfer_id, exc)
+            status = ACK_INCOMPLETE
         finally:
             if out_file is not None:
                 out_file.close()
@@ -314,7 +321,11 @@ class WorkloadReceiver:
             rx_duration_s,
             rx_throughput_mbps,
         )
-        conn.sendall(ack_packet)
+        try:
+            conn.sendall(ack_packet)
+        except (ConnectionError, socket.timeout, OSError) as exc:
+            logger.warning("Không gửi được WORKLOAD_ACK tới %s cho [%s]: %s", addr, transfer_id, exc)
+            return
 
         record = ReceivedTransferRecord(
             transfer_id=transfer_id,
